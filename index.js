@@ -1,22 +1,15 @@
-const { TwitterApi } = require("twitter-api-v2");
 const axios = require("axios");
 require("dotenv").config();
 
-// 環境変数から基本情報を取得
 const {
   RAKUTEN_API_KEY,
   RAKUTEN_ACCESS_KEY,
-  LINE_NOTIFY_TOKEN,
   HOTEL_ID,
   RAKUTEN_AFFILIATE_ID,
+  THREADS_ACCESS_TOKEN,
 } = process.env;
 
-const twitterClient = new TwitterApi({
-  appKey: process.env.TWITTER_API_KEY,
-  appSecret: process.env.TWITTER_API_SECRET_KEY,
-  accessToken: process.env.TWITTER_ACCESS_TOKEN,
-  accessSecret: process.env.TWITTER_ACCESS_TOKEN_SECRET,
-});
+const THREADS_API_BASE_URL = "https://graph.threads.net";
 
 // 実行日の次の日を取得
 const getNextDay = () => {
@@ -115,20 +108,21 @@ const checkAvailability = async () => {
       const reserveUrl =
         data.hotels[0].hotel[1].roomInfo[0].roomBasicInfo.reserveUrl;
 
-      const message = `【${formatDate(checkinDate)}】ファンタジースプリングスホテルに空室あり🎌
+      const message = `【${formatDate(checkinDate)}】
+ファンタジースプリングスホテルに空室あり🎌
 
 部屋：${truncateString(roomName)}
 予約：${reserveUrl}
 
 #ディズニーシー #東京ディズニーシー #TDS #ファンタジースプリングスホテル #ディズニーホテル #ディズニー #pr`;
 
-      await sendTwitterNotification(message);
+      await sendThreadsNotification(message, checkinDate);
     }
   } catch (error) {
     if (error?.response?.status !== 404) {
       console.error(
         `エラーが発生しました (チェックイン: ${checkinDate}):`,
-        error?.response?.data || error.message,
+        error?.response?.data || error.message || error,
       );
       hasError = true;
       latestError = error;
@@ -145,31 +139,220 @@ const checkAvailability = async () => {
   }
 };
 
-const sendTwitterNotification = async (message) => {
-  try {
-    await twitterClient.v2.tweet(message);
-  } catch (error) {
-    console.error("tweet中にエラーが発生しました:", error);
-  }
-};
+// ============================================================
+// Threads通知
+//
+// Threads APIは以下の流れで投稿する:
+//
+// 1. POST /me/threads
+//    投稿コンテナを作成
+//
+// 2. GET /{container_id}
+//    コンテナの状態を確認
+//
+// 3. POST /me/threads_publish
+//    コンテナを公開
+// ============================================================
 
-const sendLineNotification = async (message) => {
+const sendThreadsNotification = async (message, checkinDate) => {
   try {
-    await axios.post(
-      "https://notify-api.line.me/api/notify",
-      new URLSearchParams({ message }),
+    // ----------------------------------------------------------
+    // アクセストークン確認
+    // ----------------------------------------------------------
+
+    if (!THREADS_ACCESS_TOKEN) {
+      throw new Error("THREADS_ACCESS_TOKEN が設定されていません。");
+    }
+
+    // ----------------------------------------------------------
+    // 文字数確認
+    //
+    // 文字の省略は一切しない。
+    // 500文字を超えていたら投稿しない。
+    // ----------------------------------------------------------
+
+    if (message.length > 500) {
+      throw new Error(
+        `Threads投稿文字数が500文字を超えています: ${message.length}文字`,
+      );
+    }
+
+    console.log(`Threads投稿文字数: ${message.length}/500`);
+
+    // ==========================================================
+    // 1. 投稿コンテナを作成
+    // ==========================================================
+
+    console.log("Threads投稿コンテナを作成しています...");
+
+    const containerResponse = await axios.post(
+      `${THREADS_API_BASE_URL}/me/threads`,
+      null,
       {
-        headers: {
-          Authorization: `Bearer ${LINE_NOTIFY_TOKEN}`,
-          "Content-Type": "application/x-www-form-urlencoded",
+        params: {
+          media_type: "TEXT",
+          text: message,
+          access_token: THREADS_ACCESS_TOKEN,
         },
       },
     );
+
+    const creationId = containerResponse.data?.id;
+
+    if (!creationId) {
+      throw new Error(
+        `Threads投稿コンテナIDを取得できませんでした: ${JSON.stringify(
+          containerResponse.data,
+        )}`,
+      );
+    }
+
+    console.log(`Threads投稿コンテナ作成成功: ${creationId}`);
+
+    // ==========================================================
+    // 2. 投稿コンテナの状態を確認
+    //
+    // 作成直後はまだ公開できない場合があるため、
+    // STATUS が FINISHED になるまで待つ。
+    // ==========================================================
+
+    const maxAttempts = 10;
+    const waitMilliseconds = 2000;
+
+    let containerStatus = null;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      console.log(
+        `Threads投稿コンテナの状態を確認しています... (${attempt}/${maxAttempts})`,
+      );
+
+      const statusResponse = await axios.get(
+        `${THREADS_API_BASE_URL}/${creationId}`,
+        {
+          params: {
+            fields: "id,status,error_message",
+            access_token: THREADS_ACCESS_TOKEN,
+          },
+        },
+      );
+
+      containerStatus = statusResponse.data;
+
+      console.log(
+        "Threadsコンテナ状態:",
+        JSON.stringify(containerStatus, null, 2),
+      );
+
+      // --------------------------------------------------------
+      // FINISHED
+      // --------------------------------------------------------
+
+      if (containerStatus.status === "FINISHED") {
+        console.log("Threads投稿コンテナの準備が完了しました。");
+
+        break;
+      }
+
+      // --------------------------------------------------------
+      // ERROR
+      // --------------------------------------------------------
+
+      if (containerStatus.status === "ERROR") {
+        throw new Error(
+          `Threads投稿コンテナの作成に失敗しました: ${
+            containerStatus.error_message || JSON.stringify(containerStatus)
+          }`,
+        );
+      }
+
+      // --------------------------------------------------------
+      // EXPIRED
+      // --------------------------------------------------------
+
+      if (containerStatus.status === "EXPIRED") {
+        throw new Error(
+          `Threads投稿コンテナが期限切れになりました: ${creationId}`,
+        );
+      }
+
+      // --------------------------------------------------------
+      // まだ処理中
+      // --------------------------------------------------------
+
+      if (attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, waitMilliseconds));
+      }
+    }
+
+    // ----------------------------------------------------------
+    // 最終状態がFINISHEDでない場合
+    // ----------------------------------------------------------
+
+    if (containerStatus?.status !== "FINISHED") {
+      throw new Error(
+        `Threads投稿コンテナが公開可能な状態になりませんでした: ${JSON.stringify(
+          containerStatus,
+        )}`,
+      );
+    }
+
+    // ==========================================================
+    // 3. 投稿コンテナを公開
+    // ==========================================================
+
+    console.log("Threads投稿を公開しています...");
+
+    const publishResponse = await axios.post(
+      `${THREADS_API_BASE_URL}/me/threads_publish`,
+      null,
+      {
+        params: {
+          creation_id: creationId,
+          access_token: THREADS_ACCESS_TOKEN,
+        },
+      },
+    );
+
+    const postId = publishResponse.data?.id;
+
+    if (!postId) {
+      throw new Error(
+        `Threads投稿IDを取得できませんでした: ${JSON.stringify(
+          publishResponse.data,
+        )}`,
+      );
+    }
+
+    console.log(`Threadsへの投稿が完了しました。Post ID: ${postId}`);
+
+    return postId;
   } catch (error) {
-    console.error("LINE通知の送信中にエラーが発生しました:", error);
+    // ==========================================================
+    // エラー表示
+    // ==========================================================
+
+    console.error("Threadsへの投稿中にエラーが発生しました:");
+
+    if (error?.response?.data) {
+      console.error(JSON.stringify(error.response.data, null, 2));
+    } else {
+      console.error(error?.message || error?.toString() || error);
+    }
+
+    if (checkinDate) {
+      console.error(`チェックイン: ${checkinDate}`);
+    }
+
+    // ==========================================================
+    // エラーを上位へ伝える
+    // ==========================================================
+
+    hasError = true;
+    latestError = error;
+
+    return null;
   }
 };
-
 function truncateString(str) {
   // 文字列が13文字以上の場合、12文字に切り取って"..."を追加
   if (str.length > 12) {
